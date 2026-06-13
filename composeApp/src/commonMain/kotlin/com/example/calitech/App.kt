@@ -1,6 +1,7 @@
 package com.example.calitech
 
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.remember
 import androidx.navigation.compose.NavHost
 import androidx.navigation.compose.composable
 import androidx.navigation.compose.rememberNavController
@@ -43,13 +44,21 @@ fun App() {
             // Live Camera Screen
             composable(Screen.Camera.route) {
                 val viewModel = koinViewModel<CameraViewModel>()
+                // Remembered so its identity is stable; a fresh lambda each recomposition
+                // would force the camera preview's UIKitView to recompose on every pose result.
+                val onPoseDetected = remember(viewModel) {
+                    { result: com.example.calitech.domain.model.PoseResult ->
+                        viewModel.onPoseResultReceived(result)
+                    }
+                }
                 CameraScreen(
                     viewModel = viewModel,
                     onBack = { navController.popBackStack() },
                     cameraPreview = { isFrontCamera, onFrame ->
                         PlatformCameraPreview(
                             isFrontCamera = isFrontCamera,
-                            onFrameCaptured = onFrame
+                            onFrameCaptured = onFrame,
+                            onPoseDetected = onPoseDetected
                         )
                     }
                 )

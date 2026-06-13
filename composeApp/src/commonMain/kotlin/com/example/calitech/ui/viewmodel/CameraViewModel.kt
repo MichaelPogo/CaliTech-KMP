@@ -11,13 +11,15 @@ import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
+import kotlinx.coroutines.sync.Mutex
+
 /**
  * UI State for the Camera screen.
  */
 data class CameraUiState(
     val isDetecting: Boolean = false,
     val poseResult: PoseResult = PoseResult.EMPTY,
-    val isFrontCamera: Boolean = false,
+    val isFrontCamera: Boolean = true,
     val errorMessage: String? = null
 )
 
@@ -36,13 +38,21 @@ class CameraViewModel(
     private val _uiState = MutableStateFlow(CameraUiState())
     val uiState: StateFlow<CameraUiState> = _uiState.asStateFlow()
 
+    private val inferenceMutex = Mutex()
+
     /**
      * Process a single camera frame through MoveNet.
      * Called by the camera preview for each analysis frame.
      */
+    private var vmFrameCount = 0
+
     fun onFrameCaptured(frame: CameraFrame) {
-        // Skip if already processing to avoid backpressure
-        if (_uiState.value.isDetecting) return
+        vmFrameCount++
+        if (vmFrameCount <= 3 || vmFrameCount % 60 == 0) {
+            println("CaliTech ViewModel: onFrameCaptured #$vmFrameCount (${frame.width}x${frame.height})")
+        }
+        // Strict thread-safe frame drop to prevent overlapping invocations
+        if (!inferenceMutex.tryLock()) return
 
         viewModelScope.launch {
             _uiState.update { it.copy(isDetecting = true) }
@@ -51,8 +61,12 @@ class CameraViewModel(
                 val result = poseEstimationUseCase(
                     imageBytes = frame.data,
                     width = frame.width,
-                    height = frame.height
+                    height = frame.height,
+                    isFrontCamera = frame.isFrontCamera
                 )
+                if (vmFrameCount <= 5 || result.score > 0f) {
+                    println("CaliTech ViewModel: result score=${result.score}, keypoints=${result.keypoints.size}, nonZero=${result.keypoints.count { it.confidence > 0.2f }}")
+                }
                 _uiState.update {
                     it.copy(
                         isDetecting = false,
@@ -60,13 +74,16 @@ class CameraViewModel(
                         errorMessage = null
                     )
                 }
-            } catch (e: Exception) {
+            } catch (e: Throwable) {
+                println("CaliTech ViewModel: detection threw ${e::class.simpleName}: ${e.message}")
                 _uiState.update {
                     it.copy(
                         isDetecting = false,
-                        errorMessage = e.message
+                        errorMessage = e.message ?: "Unknown error in pose detection"
                     )
                 }
+            } finally {
+                inferenceMutex.unlock()
             }
         }
     }
@@ -76,6 +93,15 @@ class CameraViewModel(
      */
     fun toggleCamera() {
         _uiState.update { it.copy(isFrontCamera = !it.isFrontCamera) }
+    }
+
+    /**
+     * Receive a pose result detected via the iOS native CVPixelBuffer fast path.
+     * Called from [PlatformCameraPreview]'s onPoseDetected callback; bypasses the
+     * ByteArray pipeline entirely so detection works regardless of pixel format.
+     */
+    fun onPoseResultReceived(result: PoseResult) {
+        _uiState.update { it.copy(poseResult = result, isDetecting = false) }
     }
 
     /**
